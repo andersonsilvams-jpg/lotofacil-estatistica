@@ -1,6 +1,7 @@
 import io
 import random
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import requests
@@ -47,6 +48,12 @@ color:white; align-items:center; justify-content:center; font-weight:700;}
 .small-note {color:#888; font-size:.85rem;}
 </style>
 """, unsafe_allow_html=True)
+
+def brl(valor):
+    """Formata em reais: 1234.5 -> 'R$ 1.234,50'."""
+    texto = f"{abs(valor):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"-R$ {texto}" if valor < 0 else f"R$ {texto}"
+
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_json(url):
@@ -376,10 +383,40 @@ def rankings_for_training(training, recent_window, candidate_size):
         "candidate_size": candidate_size,
     }
 
-def run_strategy_backtest(history, test_window, bets_per_draw, candidate_size, recent_window, progress=None):
-    """Walk-forward backtest: each target contest is scored using only earlier contests."""
-    start_position = max(1, len(history) - test_window)
-    target_positions = list(range(start_position, len(history)))
+def plano_orcamento_mensal(history, meses, apostas_mes, apostas_por_concurso):
+    """Monta o plano {posição no histórico: apostas} respeitando o limite mensal.
+
+    Usa os últimos `meses` meses com sorteio. Em cada mês, distribui `apostas_mes`
+    apostas em concursos espaçados ao longo do mês, com até `apostas_por_concurso`
+    por concurso (se o mês tiver poucos concursos, cada um recebe mais apostas).
+    """
+    datas = history["data"]
+    meses_hist = datas.dt.to_period("M")
+    ultimos = [m for m in meses_hist.dropna().unique()][-meses:]
+    plano = {}
+    for mes in ultimos:
+        posicoes = [p for p in np.flatnonzero((meses_hist == mes).to_numpy()) if p >= 1]
+        if not posicoes:
+            continue
+        k = min(len(posicoes), max(1, -(-apostas_mes // apostas_por_concurso)))
+        escolhidas = sorted({posicoes[int(round(i))] for i in np.linspace(0, len(posicoes) - 1, k)})
+        base, resto = divmod(apostas_mes, len(escolhidas))
+        for i, pos in enumerate(escolhidas):
+            plano[int(pos)] = base + (1 if i < resto else 0)
+    return {pos: q for pos, q in plano.items() if q > 0}
+
+
+def run_strategy_backtest(history, test_window, bets_per_draw, candidate_size, recent_window, progress=None, plan=None):
+    """Walk-forward backtest: each target contest is scored using only earlier contests.
+
+    Sem `plan`, joga `bets_per_draw` apostas em cada um dos últimos `test_window` concursos.
+    Com `plan` ({posição: apostas}), joga apenas nos concursos e quantidades do plano.
+    """
+    if plan:
+        target_positions = sorted(plan)
+    else:
+        start_position = max(1, len(history) - test_window)
+        target_positions = list(range(start_position, len(history)))
     total_steps = max(1, len(target_positions) * len(BACKTEST_STRATEGIES))
     step = 0
     records = []
@@ -394,7 +431,7 @@ def run_strategy_backtest(history, test_window, bets_per_draw, candidate_size, r
             step += 1
             generated = build_games(
                 strategy=strategy_name,
-                quantity=bets_per_draw,
+                quantity=plan[position] if plan else bets_per_draw,
                 candidate_size=candidate_size,
                 overall_rank=rankings["overall_rank"],
                 cold_rank=rankings["cold_rank"],
@@ -410,6 +447,7 @@ def run_strategy_backtest(history, test_window, bets_per_draw, candidate_size, r
                     "Estratégia": strategy_name,
                     "Concurso testado": int(target["concurso"]),
                     "Data": target["data"].strftime("%d/%m/%Y") if pd.notna(target["data"]) else "",
+                    "Mês": target["data"].strftime("%Y-%m") if pd.notna(target["data"]) else "",
                     "Aposta": ticket_index,
                     "Dezenas apostadas": " ".join(f"{n:02d}" for n in game),
                     "Acertos": hits,
@@ -468,6 +506,21 @@ def summarize_backtest(backtest_df):
         ascending=[False, False],
     ).reset_index(drop=True)
 
+@st.cache_data(show_spinner="Calculando opções de fechamento...")
+def opcoes_fechamento(n_dezenas):
+    rows = []
+    for condicao in range(15, 10, -1):
+        for garantia in range(condicao, 10, -1):
+            jogos, _ = gerar_fechamento(list(range(1, n_dezenas + 1)), garantia, condicao)
+            rows.append({
+                "Se sair pelo menos": f"{condicao} das {n_dezenas}",
+                "Garante": f"{garantia} pontos",
+                "Apostas": len(jogos),
+                "Custo": len(jogos) * PRECO_APOSTA,
+            })
+    return pd.DataFrame(rows).sort_values(["Apostas", "Se sair pelo menos"]).reset_index(drop=True)
+
+
 def enviar_para_conferidor(jogos):
     """Callback: roda antes da página ser redesenhada, então pode alterar o campo do Conferidor."""
     st.session_state["conferidor_texto"] = "\n".join(
@@ -486,6 +539,21 @@ with st.sidebar:
         get_json.clear()
         st.rerun()
     st.caption("O histórico é atualizado diariamente pelo GitHub Actions; o botão limpa o cache e consulta novamente as fontes.")
+    st.divider()
+    orcamento_mensal = st.number_input(
+        "💰 Orçamento mensal (R$)",
+        min_value=PRECO_APOSTA,
+        max_value=10000.0,
+        value=70.0,
+        step=PRECO_APOSTA,
+        format="%.2f",
+        help="Limite de gasto por mês. O gerador, o conferidor, os fechamentos e o comparador usam este valor.",
+    )
+    max_apostas_mes = int(orcamento_mensal // PRECO_APOSTA)
+    st.caption(
+        f"Cabem **{max_apostas_mes} apostas simples** por mês "
+        f"(R$ {max_apostas_mes * PRECO_APOSTA:.2f}).".replace(".", ",", 1)
+    )
 
 try:
     with st.spinner("Verificando o último concurso..."):
@@ -581,6 +649,13 @@ with tab1:
             "Retorno médio em prêmios fixos por aposta",
             f"R$ {RETORNO_FIXO_ESPERADO:.2f}".replace(".", ","),
             help="Média de longo prazo das faixas de 11, 12 e 13 acertos. As faixas de 14 e 15 são pagas por rateio e não entram nesta conta.",
+        )
+        st.metric(
+            f"Com o seu orçamento ({max_apostas_mes} apostas/mês)",
+            f"{brl(max_apostas_mes * RETORNO_FIXO_ESPERADO)} de volta por mês",
+            delta=f"saldo médio de {brl(max_apostas_mes * (RETORNO_FIXO_ESPERADO - PRECO_APOSTA))}",
+            delta_color="off",
+            help="Média de longo prazo só com os prêmios fixos. Na maioria dos meses o retorno é zero ou um prêmio de R$ 7.",
         )
         st.caption(
             "Valores de aposta e prêmios fixos vigentes em 2026. Confira sempre no site da CAIXA, "
@@ -793,7 +868,13 @@ with tab4:
     with gen_col1:
         strategy = st.selectbox("Perfil de geração", strategy_options)
     with gen_col2:
-        qty = st.selectbox("Quantidade de jogos", [5, 10, 15, 20, 30], index=2)
+        qty_options = sorted({q for q in [5, 10, 15, 20, 30] if q <= max_apostas_mes} | {max_apostas_mes})
+        qty = st.selectbox(
+            "Quantidade de jogos",
+            qty_options,
+            index=len(qty_options) - 1,
+            help=f"Limitado ao orçamento mensal: até {max_apostas_mes} apostas (R$ {max_apostas_mes * PRECO_APOSTA:.2f}).",
+        )
     with gen_col3:
         candidate_size = st.slider(
             "Tamanho do grupo candidato",
@@ -984,11 +1065,27 @@ with tab_conf:
                 step=1,
             )
         with conf_col2:
-            janela_conf = st.selectbox(
-                "Simular estes jogos nos últimos concursos",
-                [50, 100, 200, 500, 1000, len(history)],
+            meses_conf = st.selectbox(
+                "Simular nos últimos",
+                [6, 12, 24, 36, 60],
                 index=1,
-                format_func=lambda v: "Todo o histórico" if v == len(history) else f"{v} concursos",
+                format_func=lambda v: f"{v} meses",
+            )
+
+        custo_rodada = sum(custo_aposta(len(j)) for j in jogos_usuario)
+        if custo_rodada > orcamento_mensal:
+            st.warning(
+                f"Estes {len(jogos_usuario)} jogos custam {brl(custo_rodada)} por concurso, acima do seu orçamento "
+                f"de {brl(orcamento_mensal)} por mês. A simulação abaixo considera jogá-los uma vez por mês, "
+                "mas isso estoura o orçamento."
+            )
+            rodadas_mes = 1
+        else:
+            rodadas_mes = int(orcamento_mensal // custo_rodada)
+            st.info(
+                f"Estes {len(jogos_usuario)} jogos custam {brl(custo_rodada)} por concurso. Com {brl(orcamento_mensal)} "
+                f"por mês, dá para jogá-los em **{rodadas_mes} {'concurso' if rodadas_mes == 1 else 'concursos'} por mês** "
+                f"({brl(rodadas_mes * custo_rodada)})."
             )
 
         alvo = history[history["concurso"] == concurso_alvo]
@@ -1020,21 +1117,55 @@ with tab_conf:
                 "mostra quantas dessas combinações premiaram. Prêmios de 14 e 15 acertos são por rateio e não entram na soma."
             )
 
-        st.markdown(f"**Como estes jogos teriam se saído nos últimos {min(janela_conf, len(history))} concursos**")
-        simulacao = conferir_historico(jogos_usuario, history.tail(janela_conf))
-        st.dataframe(simulacao, hide_index=True, width="stretch")
-        gasto_total = simulacao["Gasto (R$)"].sum()
-        retorno_total = simulacao["Prêmios fixos (R$)"].sum()
-        s1, s2, s3 = st.columns(3)
-        s1.metric("Gasto total", f"R$ {gasto_total:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
-        s2.metric("Prêmios fixos", f"R$ {retorno_total:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
-        s3.metric(
-            "Retorno por real apostado",
-            f"R$ {retorno_total / gasto_total:.2f}".replace(".", ",") if gasto_total else "—",
-            help=("A média teórica de longo prazo nas faixas fixas é R$ " + f"{RETORNO_FIXO_ESPERADO / PRECO_APOSTA:.2f}".replace(".", ",") + " por real apostado."),
+        st.markdown(
+            f"**Se você tivesse jogado estes jogos em {rodadas_mes} concurso(s) por mês, "
+            f"nos últimos {meses_conf} meses**"
         )
+        plano_conf = plano_orcamento_mensal(history, meses_conf, rodadas_mes, 1)
+        concursos_sim = history.iloc[sorted(plano_conf)]
+        linhas_mes = []
+        for mes, grupo in concursos_sim.groupby(concursos_sim["data"].dt.to_period("M")):
+            sim_mes = conferir_historico(jogos_usuario, grupo)
+            linhas_mes.append({
+                "Mês": mes.strftime("%m/%Y"),
+                "Concursos jogados": len(grupo),
+                "Gasto (R$)": round(float(sim_mes["Gasto (R$)"].sum()), 2),
+                "Prêmios fixos (R$)": round(float(sim_mes["Prêmios fixos (R$)"].sum()), 2),
+                "11 pts": int(sim_mes["11 acertos"].sum()),
+                "12 pts": int(sim_mes["12 acertos"].sum()),
+                "13 pts": int(sim_mes["13 acertos"].sum()),
+                "14 pts": int(sim_mes["14 acertos"].sum()),
+                "15 pts": int(sim_mes["15 acertos"].sum()),
+            })
+        por_mes = pd.DataFrame(linhas_mes)
+        por_mes["Saldo (R$)"] = (por_mes["Prêmios fixos (R$)"] - por_mes["Gasto (R$)"]).round(2)
+        por_mes["Saldo acumulado (R$)"] = por_mes["Saldo (R$)"].cumsum().round(2)
+
+        gasto_total = float(por_mes["Gasto (R$)"].sum())
+        retorno_total = float(por_mes["Prêmios fixos (R$)"].sum())
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Gasto no período", brl(gasto_total))
+        s2.metric("Prêmios fixos", brl(retorno_total))
+        s3.metric("Saldo", brl(retorno_total - gasto_total))
+        s4.metric("Meses com algum prêmio", f"{int((por_mes['Prêmios fixos (R$)'] > 0).sum())} de {len(por_mes)}")
+
+        saldo_fig = px.bar(
+            por_mes,
+            x="Mês",
+            y="Saldo (R$)",
+            color=np.where(por_mes["Saldo (R$)"] >= 0, "Mês positivo", "Mês negativo"),
+            color_discrete_map={"Mês positivo": "#16A36A", "Mês negativo": "#E09B35"},
+            title="Saldo de cada mês (prêmios fixos menos gasto)",
+        )
+        saldo_fig.update_layout(legend_title="", xaxis_title="Mês")
+        st.plotly_chart(saldo_fig, width="stretch")
+        st.dataframe(por_mes, hide_index=True, width="stretch")
+
+        with st.expander("Detalhe por jogo no período"):
+            st.dataframe(conferir_historico(jogos_usuario, concursos_sim), hide_index=True, width="stretch")
         st.caption(
-            "Simulação retrospectiva com os mesmos jogos repetidos em cada concurso. "
+            "Simulação retrospectiva: os mesmos jogos em concursos espaçados ao longo de cada mês. "
+            "Prêmios de 14 e 15 acertos (rateio) aparecem na contagem mas não entram no saldo. "
             "Serve para conferir histórico, não para prever resultados."
         )
 
@@ -1049,7 +1180,7 @@ with tab_fech:
     dezenas_fech = st.multiselect(
         "Dezenas do grupo (16 a 19)",
         options=list(range(1, 26)),
-        default=sorted(overall_rank[:18]),
+        default=sorted(overall_rank[:17]),
         format_func=lambda n: f"{n:02d}",
     )
     f_col1, f_col2 = st.columns(2)
@@ -1074,11 +1205,19 @@ with tab_fech:
         st.info(f"Selecionadas: {n_grupo}. Escolha entre 16 e 19 dezenas.")
     else:
         aposta_cheia = custo_aposta(n_grupo)
+        cabe_cheia = "cabe" if aposta_cheia <= orcamento_mensal else "não cabe"
         st.caption(
-            f"Para comparar: marcar as {n_grupo} dezenas numa única aposta custa "
-            f"R$ {aposta_cheia:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-            + f" ({int(aposta_cheia / PRECO_APOSTA)} apostas simples) e cobre todas as combinações."
+            f"Para comparar: marcar as {n_grupo} dezenas numa única aposta custa {brl(aposta_cheia)} "
+            f"({int(aposta_cheia / PRECO_APOSTA)} apostas simples), cobre todas as combinações e "
+            f"{cabe_cheia} no seu orçamento de {brl(orcamento_mensal)}."
         )
+
+        with st.expander(f"O que cabe em {brl(orcamento_mensal)} com {n_grupo} dezenas", expanded=True):
+            opcoes = opcoes_fechamento(n_grupo)
+            opcoes["Cabe no orçamento"] = np.where(opcoes["Custo"] <= orcamento_mensal, "✅ Sim", "❌ Não")
+            opcoes["Custo"] = opcoes["Custo"].apply(brl)
+            st.dataframe(opcoes, hide_index=True, width="stretch")
+            st.caption("A quantidade de apostas não depende de quais dezenas você escolheu, só de quantas.")
         if st.button("🧮 Montar fechamento", type="primary"):
             with st.spinner("Calculando a menor quantidade de apostas que encontrei para essa garantia..."):
                 jogos_fech, garantido = gerar_fechamento(dezenas_fech, garantia, condicao)
@@ -1096,8 +1235,13 @@ with tab_fech:
             custo_fech = len(jogos_fech) * PRECO_APOSTA
             m1, m2, m3 = st.columns(3)
             m1.metric("Apostas simples", len(jogos_fech))
-            m2.metric("Custo", f"R$ {custo_fech:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
+            m2.metric("Custo", brl(custo_fech))
             m3.metric("Economia vs. aposta cheia", f"{(1 - custo_fech / aposta_cheia) * 100:.1f}%".replace(".", ","))
+            if custo_fech > orcamento_mensal:
+                st.warning(
+                    f"Este fechamento custa {brl(custo_fech)}, acima do seu orçamento de {brl(orcamento_mensal)}. "
+                    "Veja na tabela acima uma combinação que cabe."
+                )
             if fech["garantido"]:
                 st.success(
                     f"Garantia verificada: se {fech['condicao']} ou mais das {len(fech['dezenas'])} dezenas forem "
@@ -1133,17 +1277,54 @@ with tab5:
         "por acaso e não altera as probabilidades matemáticas dos próximos concursos."
     )
 
+    bt_mode = st.radio(
+        "Tipo de simulação",
+        ["Com o meu orçamento mensal", "Estudo amplo (ignora o orçamento)"],
+        horizontal=True,
+        key="bt_mode",
+        help=(
+            "Com o orçamento: cada estratégia joga só as apostas que cabem no seu limite por mês, "
+            "como você jogaria de verdade. Estudo amplo: simula muito mais apostas para medir as "
+            "estratégias com precisão, sem relação com quanto você gastaria."
+        ),
+    )
+    modo_orcamento = bt_mode == "Com o meu orçamento mensal"
+
     bt_col1, bt_col2, bt_col3 = st.columns(3)
-    with bt_col1:
-        bt_window = st.selectbox(
-            "Concursos a testar",
-            [100, 200, 500, 1000],
-            index=2,
-            key="bt_window",
-            help="Janelas maiores dão resultados mais confiáveis. 1.000 concursos leva cerca de 20 a 40 segundos.",
-        )
-    with bt_col2:
-        bt_bets = st.selectbox("Apostas por estratégia em cada concurso", [1, 3, 5, 10], index=2, key="bt_bets")
+    if modo_orcamento:
+        with bt_col1:
+            bt_months = st.selectbox(
+                "Período simulado",
+                [6, 12, 24, 36, 60],
+                index=2,
+                format_func=lambda v: f"Últimos {v} meses",
+                key="bt_months",
+            )
+        with bt_col2:
+            per_contest_options = sorted({q for q in [1, 2, 5, 10] if q <= max_apostas_mes} | {max_apostas_mes})
+            bt_per_contest = st.selectbox(
+                "Como distribuir as apostas do mês",
+                per_contest_options,
+                index=0,
+                format_func=lambda q: (
+                    f"Todas as {max_apostas_mes} num só concurso" if q == max_apostas_mes
+                    else f"{q} por concurso, em {-(-max_apostas_mes // q)} concursos"
+                ),
+                key="bt_per_contest",
+            )
+        bt_window, bt_bets = None, None
+    else:
+        with bt_col1:
+            bt_window = st.selectbox(
+                "Concursos a testar",
+                [100, 200, 500, 1000],
+                index=2,
+                key="bt_window",
+                help="Janelas maiores dão resultados mais confiáveis. 1.000 concursos leva cerca de 20 a 40 segundos.",
+            )
+        with bt_col2:
+            bt_bets = st.selectbox("Apostas por estratégia em cada concurso", [1, 3, 5, 10], index=2, key="bt_bets")
+        bt_months, bt_per_contest = None, None
     with bt_col3:
         bt_candidate_size = st.slider(
             "Grupo candidato das estratégias por ranking",
@@ -1160,29 +1341,44 @@ with tab5:
         key="bt_recent_window",
     )
 
-    st.caption(
-        f"Serão comparadas {len(BACKTEST_STRATEGIES)} estratégias, incluindo uma referência aleatória. "
-        f"Com a configuração atual, serão geradas aproximadamente "
-        f"{bt_window * bt_bets * len(BACKTEST_STRATEGIES):,} apostas simuladas."
-    )
+    if modo_orcamento:
+        bt_plan = plano_orcamento_mensal(history, bt_months, max_apostas_mes, bt_per_contest)
+        apostas_por_estrategia = sum(bt_plan.values())
+        st.caption(
+            f"Cada uma das {len(BACKTEST_STRATEGIES)} estratégias joga {max_apostas_mes} apostas por mês "
+            f"({brl(max_apostas_mes * PRECO_APOSTA)}) durante {bt_months} meses: "
+            f"{apostas_por_estrategia} apostas e {brl(apostas_por_estrategia * PRECO_APOSTA)} no total por estratégia."
+        )
+    else:
+        bt_plan = None
+        st.caption(
+            f"Serão comparadas {len(BACKTEST_STRATEGIES)} estratégias, incluindo uma referência aleatória, com "
+            f"{bt_window * bt_bets:,} apostas simuladas por estratégia. ".replace(",", ".")
+            + "Este modo mede as estratégias; os valores em reais não representam um gasto real seu."
+        )
 
-    if st.button("▶️ Executar backtest", type="primary", key="run_backtest"):
+    if st.button("▶️ Executar simulação", type="primary", key="run_backtest"):
         progress_bar = st.progress(0, text="Preparando simulação...")
         with st.spinner("Executando a simulação histórica sem vazamento de informação..."):
             bt_results, bt_draws_tested = run_strategy_backtest(
                 history=history,
-                test_window=bt_window,
-                bets_per_draw=bt_bets,
+                test_window=bt_window or 0,
+                bets_per_draw=bt_bets or 0,
                 candidate_size=bt_candidate_size,
                 recent_window=bt_recent_window,
                 progress=progress_bar,
+                plan=bt_plan,
             )
         progress_bar.empty()
         st.session_state["backtest_results"] = bt_results
         st.session_state["backtest_draws_tested"] = bt_draws_tested
         st.session_state["backtest_config"] = {
+            "modo_orcamento": modo_orcamento,
             "window": bt_window,
             "bets": bt_bets,
+            "months": bt_months,
+            "per_contest": bt_per_contest,
+            "apostas_mes": max_apostas_mes,
             "candidate_size": bt_candidate_size,
             "recent_window": bt_recent_window,
         }
@@ -1199,10 +1395,92 @@ with tab5:
             total_bets = len(results)
             first_contest = int(results["Concurso testado"].min())
             last_contest = int(results["Concurso testado"].max())
-            top_rate = float(summary.iloc[0]["Taxa 11+ (%)"])
 
+            if config.get("modo_orcamento"):
+                results = results.copy()
+                results["Prêmio (R$)"] = results["Acertos"].map(PREMIOS_FIXOS).fillna(0.0)
+                mensal = (
+                    results.groupby(["Estratégia", "Mês"])
+                    .agg(Apostas=("Acertos", "size"), Premios=("Prêmio (R$)", "sum"),
+                         Quatorze=("Acertos", lambda x: int((x >= 14).sum())))
+                    .reset_index()
+                )
+                mensal["Gasto"] = mensal["Apostas"] * PRECO_APOSTA
+                mensal["Saldo"] = mensal["Premios"] - mensal["Gasto"]
+                mensal = mensal.sort_values(["Estratégia", "Mês"])
+                mensal["Saldo acumulado"] = mensal.groupby("Estratégia")["Saldo"].cumsum()
+                n_meses = mensal["Mês"].nunique()
+
+                resumo_mensal = (
+                    mensal.groupby("Estratégia")
+                    .agg(
+                        Meses=("Mês", "size"),
+                        Gasto=("Gasto", "sum"),
+                        Premios=("Premios", "sum"),
+                        Saldo=("Saldo", "sum"),
+                        SaldoMedio=("Saldo", "mean"),
+                        MesesComPremio=("Premios", lambda x: int((x > 0).sum())),
+                        MesesNoLucro=("Saldo", lambda x: int((x > 0).sum())),
+                        MelhorMes=("Premios", "max"),
+                        Quatorze=("Quatorze", "sum"),
+                    )
+                    .reset_index()
+                    .sort_values("Saldo", ascending=False)
+                )
+                esperado_mes = config["apostas_mes"] * (RETORNO_FIXO_ESPERADO - PRECO_APOSTA)
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Meses simulados", n_meses)
+                m2.metric("Gasto por estratégia", brl(config["apostas_mes"] * PRECO_APOSTA * n_meses))
+                m3.metric(
+                    "Melhor saldo no período",
+                    brl(float(resumo_mensal["Saldo"].max())),
+                    help=f"Estratégia: {resumo_mensal.iloc[0]['Estratégia']}",
+                )
+                m4.metric("Saldo esperado pela matemática", brl(esperado_mes * n_meses))
+
+                st.markdown(f"### Seu orçamento: {config['apostas_mes']} apostas por mês")
+                tabela_mensal = pd.DataFrame({
+                    "Estratégia": resumo_mensal["Estratégia"],
+                    "Meses": resumo_mensal["Meses"],
+                    "Gasto": resumo_mensal["Gasto"].apply(brl),
+                    "Prêmios fixos": resumo_mensal["Premios"].apply(brl),
+                    "Saldo": resumo_mensal["Saldo"].apply(brl),
+                    "Saldo médio/mês": resumo_mensal["SaldoMedio"].apply(brl),
+                    "Meses com prêmio": resumo_mensal["MesesComPremio"],
+                    "Meses no lucro": resumo_mensal["MesesNoLucro"],
+                    "Maior prêmio num mês": resumo_mensal["MelhorMes"].apply(brl),
+                    "Apostas com 14+": resumo_mensal["Quatorze"],
+                })
+                st.dataframe(tabela_mensal, hide_index=True, width="stretch")
+                st.caption(
+                    f"Saldo médio esperado pela matemática: {brl(esperado_mes)} por mês para qualquer estratégia "
+                    "(só prêmios fixos). Prêmios de 14 e 15 acertos são rateio: aparecem na contagem, mas não no saldo."
+                )
+
+                meses_ordem = sorted(mensal["Mês"].unique())
+                referencia = pd.DataFrame({
+                    "Estratégia": "Esperado pela matemática",
+                    "Mês": meses_ordem,
+                    "Saldo acumulado": [esperado_mes * (i + 1) for i in range(len(meses_ordem))],
+                })
+                linha_fig = px.line(
+                    pd.concat([mensal[["Estratégia", "Mês", "Saldo acumulado"]], referencia], ignore_index=True),
+                    x="Mês",
+                    y="Saldo acumulado",
+                    color="Estratégia",
+                    title="Saldo acumulado mês a mês (prêmios fixos menos gasto)",
+                )
+                linha_fig.update_traces(
+                    selector={"name": "Esperado pela matemática"},
+                    line={"dash": "dash", "color": "#E05252", "width": 3},
+                )
+                linha_fig.update_layout(xaxis_title="Mês", yaxis_title="Saldo acumulado (R$)")
+                st.plotly_chart(linha_fig, width="stretch")
+
+            top_rate = float(summary.iloc[0]["Taxa 11+ (%)"])
             metric1, metric2, metric3, metric4 = st.columns(4)
-            metric1.metric("Concursos avaliados", f"{contest_count:,}".replace(",", "."))
+            metric1.metric("Concursos jogados", f"{contest_count:,}".replace(",", "."))
             metric2.metric("Apostas simuladas", f"{total_bets:,}".replace(",", "."))
             metric3.metric("Faixa testada", f"{first_contest}–{last_contest}")
             metric4.metric(
@@ -1215,10 +1493,15 @@ with tab5:
             taxa_teorica_txt = f"{PROB_11_MAIS * 100:.2f}%".replace(".", ",")
             significant = summary[summary["Resultado do teste"] != "Igual ao acaso"]
             if significant.empty:
+                pouco = (
+                    " Com o número de apostas que cabe no orçamento, a margem de erro é grande: "
+                    "use o Estudo amplo para medir as estratégias com mais precisão."
+                    if config.get("modo_orcamento") else ""
+                )
                 st.success(
                     "**Conclusão:** nenhuma estratégia ficou diferente do acaso nesta simulação. "
                     f"A taxa teórica de 11+ acertos de qualquer aposta é {taxa_teorica_txt}; "
-                    "as diferenças entre as estratégias cabem na variação natural."
+                    "as diferenças entre as estratégias cabem na variação natural." + pouco
                 )
             else:
                 nomes = ", ".join(
@@ -1227,16 +1510,23 @@ with tab5:
                 )
                 st.warning(
                     f"**Diferença estatística detectada em:** {nomes}. Antes de confiar nisso, repita o teste "
-                    "com outra janela de concursos: um efeito real precisa se manter em períodos diferentes. "
-                    "Mesmo uma taxa um pouco maior de 11+ não torna a aposta lucrativa — veja o saldo na tabela."
+                    "com outro período: um efeito real precisa se manter em períodos diferentes. "
+                    "Mesmo uma taxa um pouco maior de 11+ não torna a aposta lucrativa — veja o saldo."
                 )
 
-            st.caption(
-                f"Configuração utilizada: {config.get('window', '—')} concursos · "
-                f"{config.get('bets', '—')} apostas por estratégia/concurso · "
-                f"grupo candidato de {config.get('candidate_size', '—')} dezenas · "
-                f"tendência recente de {config.get('recent_window', '—')} concursos."
-            )
+            if config.get("modo_orcamento"):
+                st.caption(
+                    f"Configuração: últimos {config.get('months')} meses · {config.get('apostas_mes')} apostas/mês, "
+                    f"{config.get('per_contest')} por concurso · grupo candidato de {config.get('candidate_size')} "
+                    f"dezenas · tendência recente de {config.get('recent_window')} concursos."
+                )
+            else:
+                st.caption(
+                    f"Configuração: {config.get('window', '—')} concursos · "
+                    f"{config.get('bets', '—')} apostas por estratégia/concurso · "
+                    f"grupo candidato de {config.get('candidate_size', '—')} dezenas · "
+                    f"tendência recente de {config.get('recent_window', '—')} concursos."
+                )
 
             st.markdown("### Resultado por estratégia")
             st.caption(
@@ -1247,7 +1537,11 @@ with tab5:
                 f"Gasto considera R$ {PRECO_APOSTA:.2f} por aposta e prêmios fixos de 11, 12 e 13 acertos; "
                 "14 e 15 são rateio e não entram no saldo."
             )
-            summary_view = summary.drop(columns=["_ic_inf", "_ic_sup"])
+            colunas_ocultas = ["_ic_inf", "_ic_sup"]
+            if not config.get("modo_orcamento"):
+                # No estudo amplo os valores em reais não representam um gasto real; evita confusão.
+                colunas_ocultas += ["Gasto (R$)", "Prêmios fixos (R$)", "Saldo sem 14/15 (R$)"]
+            summary_view = summary.drop(columns=colunas_ocultas)
             st.dataframe(summary_view, hide_index=True, width="stretch")
 
             distribution = []

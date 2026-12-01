@@ -17,6 +17,17 @@ Painel Streamlit para análise do histórico da Lotofácil, com uma área dedica
 - Tabela de probabilidades e prêmios de uma aposta simples.
 - Exportação de jogos e rankings em CSV e Excel.
 
+## Orçamento mensal
+
+Na barra lateral há o campo **Orçamento mensal** (padrão R$ 70,00 = 20 apostas simples). Ele limita:
+
+- a quantidade de jogos do gerador;
+- a simulação do Conferidor, que mostra quantos concursos por mês cabem no orçamento e o saldo mês a mês;
+- os Fechamentos, que mostram quais garantias cabem no orçamento para o número de dezenas escolhido;
+- o Comparador, que no modo padrão simula cada estratégia jogando só o que cabe por mês, com saldo mensal e acumulado.
+
+O modo "Estudo amplo" do Comparador continua disponível para medir as estratégias com muitas apostas; nele os valores em reais ficam ocultos, porque não representam um gasto real.
+
 ## Atualização dos dados
 
 O GitHub Actions executa diariamente às 07h15 (horário de Campo Grande, UTC-4). Ele tenta baixar a planilha histórica diretamente do serviço de Loterias da CAIXA. Se esse download estiver indisponível, usa como contingência um CSV público compilado a partir dos resultados da CAIXA, publicado pelo ValorFinal sob licença CC BY 4.0, com atribuição.
