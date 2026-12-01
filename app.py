@@ -1,11 +1,30 @@
 import io
 import random
-from datetime import datetime
 
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+
+from analise_utils import (
+    MEDIA_TEORICA,
+    PRECO_APOSTA,
+    PREMIOS_FIXOS,
+    PROB_11_MAIS,
+    PROB_12_MAIS,
+    RETORNO_FIXO_ESPERADO,
+    Z_BONFERRONI,
+    alertas_padrao,
+    avaliar_estrategia,
+    conferir_historico,
+    conferir_jogo,
+    custo_aposta,
+    gerar_fechamento,
+    ler_jogos,
+    perfil_padroes,
+    tabela_probabilidades,
+    valor_premios_fixos,
+)
 
 st.set_page_config(page_title="Lotofácil Estatística", page_icon="🍀", layout="wide")
 
@@ -75,6 +94,37 @@ def load_history():
     # Última contingência: planilha histórica oficial da CAIXA.
     from dados_utils import baixar_historico_caixa
     return baixar_historico_caixa(), "Planilha histórica oficial da CAIXA"
+
+
+def completar_com_ultimo_concurso(history):
+    """Consulta a API da CAIXA e acrescenta o último concurso se o CSV estiver um concurso atrás.
+
+    Retorna (history, aviso). O aviso é None quando não há nada a informar.
+    """
+    try:
+        data = get_json(CAIXA_URL)
+        numero = int(data["numero"])
+        dezenas = sorted(int(n) for n in data["listaDezenas"])
+        data_sorteio = pd.to_datetime(data.get("dataApuracao"), dayfirst=True, errors="coerce")
+    except Exception:
+        return history, None
+
+    ultimo_csv = int(history["concurso"].max())
+    if numero <= ultimo_csv:
+        return history, None
+    if numero == ultimo_csv + 1 and len(dezenas) == 15 and len(set(dezenas)) == 15:
+        novo = pd.DataFrame([{
+            "concurso": numero,
+            "data": data_sorteio,
+            "dezenas": dezenas,
+            "dezenas_txt": " ".join(f"{n:02d}" for n in dezenas),
+        }])
+        history = pd.concat([history, novo], ignore_index=True)
+        return history, f"Concurso {numero} incluído agora a partir da API da CAIXA (ainda não estava no CSV do GitHub)."
+    return history, (
+        f"O CSV vai até o concurso {ultimo_csv}, mas a CAIXA já divulgou o {numero}. "
+        "Os concursos faltantes entram na próxima atualização automática."
+    )
 
 
 def frequency_table(df):
@@ -164,7 +214,9 @@ def build_games(
     recent_rank,
     overdue_rank,
     seed=None,
+    filtro=None,
 ):
+    """Gera jogos únicos. `filtro`, se informado, recebe o jogo e devolve True para aceitá-lo."""
     rng = random.Random(seed)
     games = []
     seen = set()
@@ -184,8 +236,10 @@ def build_games(
             game = weighted_pick(rng, candidates, 15)
 
         elif strategy == "Mista — quentes + frias":
-            hot = rng.sample(overall_rank[:10], 6)
-            cold_pool = [n for n in cold_rank[:10] if n not in hot]
+            # O grupo candidato define o tamanho dos grupos quente e frio (18 → 8, 20 → 10, 25 → 15).
+            group = max(8, candidate_size - 10)
+            hot = rng.sample(overall_rank[:group], 6)
+            cold_pool = [n for n in cold_rank[:group] if n not in hot]
             if len(cold_pool) < 6:
                 cold_pool = [n for n in cold_rank if n not in hot]
             cold = rng.sample(cold_pool, 6)
@@ -237,6 +291,8 @@ def build_games(
 
         game = tuple(sorted(game))
         if len(game) != 15 or len(set(game)) != 15 or game in seen:
+            continue
+        if filtro is not None and not filtro(game):
             continue
 
         seen.add(game)
@@ -376,6 +432,14 @@ def summarize_backtest(backtest_df):
             hits: int((subset["Acertos"] == hits).sum())
             for hits in range(11, 16)
         }
+        teste = avaliar_estrategia(subset)
+        gasto = total * PRECO_APOSTA
+        retorno = valor_premios_fixos(hit_counts)
+        diferenca = (teste["taxa"] - PROB_11_MAIS) * 100
+        if teste["significativo"]:
+            veredito = "Acima do acaso" if diferenca > 0 else "Abaixo do acaso"
+        else:
+            veredito = "Igual ao acaso"
         rows.append({
             "Estratégia": strategy_name,
             "Apostas": total,
@@ -386,15 +450,30 @@ def summarize_backtest(backtest_df):
             "14 acertos": hit_counts[14],
             "15 acertos": hit_counts[15],
             "Apostas com 11+": int((subset["Acertos"] >= 11).sum()),
-            "Taxa 11+ (%)": round((subset["Acertos"] >= 11).mean() * 100, 2),
+            "Taxa 11+ (%)": round(teste["taxa"] * 100, 2),
+            "IC 95% (%)": f"{teste['ic_inf'] * 100:.1f} a {teste['ic_sup'] * 100:.1f}".replace(".", ","),
+            "Diferença p/ teórico (p.p.)": round(diferenca, 2),
+            "Resultado do teste": veredito,
             "Taxa 12+ (%)": round((subset["Acertos"] >= 12).mean() * 100, 2),
             "Média de acertos": round(float(subset["Acertos"].mean()), 3),
             "Máximo de acertos": int(subset["Acertos"].max()),
+            "Gasto (R$)": round(gasto, 2),
+            "Prêmios fixos (R$)": round(retorno, 2),
+            "Saldo sem 14/15 (R$)": round(retorno - gasto, 2),
+            "_ic_inf": teste["ic_inf"] * 100,
+            "_ic_sup": teste["ic_sup"] * 100,
         })
     return pd.DataFrame(rows).sort_values(
         ["Taxa 11+ (%)", "Média de acertos"],
         ascending=[False, False],
     ).reset_index(drop=True)
+
+def enviar_para_conferidor(jogos):
+    """Callback: roda antes da página ser redesenhada, então pode alterar o campo do Conferidor."""
+    st.session_state["conferidor_texto"] = "\n".join(
+        " ".join(f"{n:02d}" for n in jogo) for jogo in jogos
+    )
+
 
 st.title("🍀 Painel Estatístico da Lotofácil")
 st.caption("Histórico de resultados, análise especial dos concursos de final 0 e gerador de combinações.")
@@ -402,8 +481,9 @@ st.info("O painel utiliza o histórico de resultados das Loterias CAIXA, com có
 
 with st.sidebar:
     st.header("Controles")
-    if st.button("🔄 Atualizar dados agora", use_container_width=True):
+    if st.button("🔄 Atualizar dados agora", width="stretch"):
         load_history.clear()
+        get_json.clear()
         st.rerun()
     st.caption("O histórico é atualizado diariamente pelo GitHub Actions; o botão limpa o cache e consulta novamente as fontes.")
 
@@ -412,8 +492,12 @@ try:
         history, data_source = load_history()
 except Exception as exc:
     st.error(f"Falha ao carregar os resultados: {exc}")
-    st.markdown(f"[Consultar resultados oficiais na CAIXA](https://loterias.caixa.gov.br/Paginas/Lotofacil.aspx)")
+    st.markdown("[Consultar resultados oficiais na CAIXA](https://loterias.caixa.gov.br/Paginas/Lotofacil.aspx)")
     st.stop()
+
+history, aviso_atualizacao = completar_com_ultimo_concurso(history)
+if aviso_atualizacao:
+    st.warning(aviso_atualizacao)
 
 last_row = history.iloc[-1]
 final0 = history[history["concurso"] % 10 == 0].copy()
@@ -434,16 +518,20 @@ combined_rank = sorted(range(1,26), key=lambda n: (-combined_scores[n], n))
 cold_freq = overall_freq.sort_values(["Ocorrências", "Número"], ascending=[True, True]).reset_index(drop=True)
 cold_rank = cold_freq["Número"].tolist()
 
-last_seen = {n: 0 for n in range(1, 26)}
-for _, history_row in history.iterrows():
-    for n in history_row["dezenas"]:
-        last_seen[n] = int(history_row["concurso"])
+last_seen_by_number = {n: 0 for n in range(1, 26)}
+for contest_number, numbers in zip(history["concurso"], history["dezenas"]):
+    for n in numbers:
+        last_seen_by_number[n] = int(contest_number)
 latest_contest = int(history["concurso"].max())
 overdue_rank = sorted(
     range(1, 26),
-    key=lambda n: (latest_contest - last_seen[n], -n),
+    key=lambda n: (latest_contest - last_seen_by_number[n], -n),
     reverse=True,
 )
+
+padroes_reais = perfil_padroes(history)
+resultados_sorteados = set(tuple(nums) for nums in history["dezenas"])
+ultimo_resultado = list(last_row["dezenas"])
 
 
 c1, c2, c3, c4 = st.columns(4)
@@ -457,11 +545,13 @@ st.subheader(f"Último resultado · Concurso {int(last_row['concurso'])}")
 st.markdown("".join([f'<span class="ball">{n:02d}</span>' for n in last_row["dezenas"]]), unsafe_allow_html=True)
 st.caption(f"Data: {last_row['data'].strftime('%d/%m/%Y') if pd.notna(last_row['data']) else 'não informada'} · Fonte: Loterias CAIXA")
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab1, tab2, tab3, tab4, tab_conf, tab_fech, tab5, tab6 = st.tabs([
     "📊 Visão geral",
     "🔟 Concursos final 0",
     "📈 Frequência e atrasos",
     "🎲 Gerador de jogos",
+    "✅ Conferidor",
+    "🧮 Fechamentos",
     "🧪 Comparador de estratégias",
     "📚 Histórico",
 ])
@@ -471,14 +561,31 @@ with tab1:
     fig = px.bar(overall_freq.sort_values("Número"), x="Dezena", y="Ocorrências",
                  hover_data=["Frequência (%)"], title="Ocorrências de cada dezena (01 a 25)")
     fig.update_layout(xaxis_title="Dezena", yaxis_title="Quantidade de concursos")
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
     left, right = st.columns(2)
     with left:
         st.markdown("**15 dezenas mais frequentes**")
-        st.dataframe(overall_freq.head(15)[["Dezena","Ocorrências","Frequência (%)"]], hide_index=True, use_container_width=True)
+        st.dataframe(overall_freq.head(15)[["Dezena","Ocorrências","Frequência (%)"]], hide_index=True, width="stretch")
     with right:
         st.markdown("**Pares mais recorrentes**")
-        st.dataframe(pair_table(history, 15), hide_index=True, use_container_width=True)
+        st.dataframe(pair_table(history, 15), hide_index=True, width="stretch")
+
+    st.divider()
+    st.subheader("Probabilidades e prêmios de uma aposta simples")
+    prob_col, info_col = st.columns([1.3, 1])
+    with prob_col:
+        st.dataframe(tabela_probabilidades(), hide_index=True, width="stretch")
+    with info_col:
+        st.metric("Custo da aposta simples (15 dezenas)", f"R$ {PRECO_APOSTA:.2f}".replace(".", ","))
+        st.metric(
+            "Retorno médio em prêmios fixos por aposta",
+            f"R$ {RETORNO_FIXO_ESPERADO:.2f}".replace(".", ","),
+            help="Média de longo prazo das faixas de 11, 12 e 13 acertos. As faixas de 14 e 15 são pagas por rateio e não entram nesta conta.",
+        )
+        st.caption(
+            "Valores de aposta e prêmios fixos vigentes em 2026. Confira sempre no site da CAIXA, "
+            "porque podem ser reajustados."
+        )
 
 with tab2:
     st.subheader("Análise exclusiva dos concursos terminados em zero")
@@ -511,7 +618,7 @@ with tab2:
         st.dataframe(
             top15[["Posição", "Dezena", "Aparições", "Frequência (%)"]],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
 
         st.markdown("### 🤝 Pares que mais saem juntos")
@@ -525,7 +632,7 @@ with tab2:
             st.dataframe(
                 pair_table(final0, 20),
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
         with heat_col:
             st.markdown("**Mapa de calor — coocorrência das dezenas**")
@@ -552,7 +659,7 @@ with tab2:
                     "Concursos juntos: %{z}<extra></extra>"
                 )
             )
-            st.plotly_chart(heatmap, use_container_width=True)
+            st.plotly_chart(heatmap, width="stretch")
 
         st.divider()
         st.markdown("### 🎯 Frequência observada versus expectativa teórica de 60%")
@@ -602,7 +709,7 @@ with tab2:
             yaxis_title="Frequência nos concursos final 0 (%)",
             legend_title="Comparação com 60%",
         )
-        st.plotly_chart(deviation_fig, use_container_width=True)
+        st.plotly_chart(deviation_fig, width="stretch")
 
         st.markdown("**Tabela completa — diferença em relação aos 60%**")
         st.dataframe(
@@ -611,7 +718,7 @@ with tab2:
                 "Esperado (%)", "Diferença (p.p.)", "Situação"
             ]].sort_values("Frequência (%)", ascending=False),
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
 
         st.divider()
@@ -639,7 +746,7 @@ with tab2:
                 barmode="group",
                 title="Frequência por dezena: todos os concursos versus final 0",
             ),
-            use_container_width=True,
+            width="stretch",
         )
     else:
         st.warning("Ainda não há concursos final 0 na base.")
@@ -650,21 +757,21 @@ with tab3:
     recent = frequency_table(history.tail(min(period, len(history))))
     gap_rows = []
     last_draw = int(history["concurso"].max())
-    for n in range(1,26):
-        last_seen = max((int(row["concurso"]) for _, row in history.iterrows() if n in row["dezenas"]), default=0)
-        gap_rows.append({"Dezena": f"{n:02d}", "Último concurso": last_seen, "Atraso atual": last_draw-last_seen})
+    for n in range(1, 26):
+        seen = last_seen_by_number[n]
+        gap_rows.append({"Dezena": f"{n:02d}", "Último concurso": seen, "Atraso atual": last_draw - seen})
     gaps = pd.DataFrame(gap_rows).sort_values("Atraso atual", ascending=False)
     col1, col2 = st.columns(2)
     with col1:
         st.markdown(f"**Frequência nos últimos {min(period,len(history))} concursos**")
-        st.dataframe(recent, hide_index=True, use_container_width=True)
+        st.dataframe(recent, hide_index=True, width="stretch")
     with col2:
         st.markdown("**Atraso atual por dezena**")
-        st.dataframe(gaps, hide_index=True, use_container_width=True)
+        st.dataframe(gaps, hide_index=True, width="stretch")
     st.bar_chart(gaps.set_index("Dezena")["Atraso atual"])
 
 with tab4:
-    st.subheader("Gerador inteligente de combinações")
+    st.subheader("Gerador de combinações")
     st.caption(
         "Escolha um perfil estatístico, incluindo uma referência totalmente aleatória. Cada estratégia organiza os números de maneira diferente, "
         "mas não altera a probabilidade matemática de uma combinação."
@@ -716,6 +823,37 @@ with tab4:
     }
     st.info(strategy_descriptions[strategy])
 
+    with st.expander("Filtros opcionais", expanded=False):
+        evitar_populares = st.checkbox(
+            "Evitar jogos com padrões populares",
+            value=True,
+            help=(
+                "Descarta jogos com sequências longas, linhas ou colunas inteiras do volante em nível raro "
+                "nos sorteios reais, 13 ou mais dezenas do último resultado, ou iguais a um resultado já sorteado. "
+                "Não muda a chance de acertar; reduz o risco de dividir o prêmio de 14 e 15 acertos com muita gente."
+            ),
+        )
+        repetidas = st.slider(
+            f"Dezenas repetidas do último concurso ({int(last_row['concurso'])})",
+            min_value=0,
+            max_value=15,
+            value=(0, 15),
+            help="Em média, 9 das 15 dezenas se repetem de um concurso para o outro. Use para limitar o intervalo.",
+        )
+        st.caption(
+            f"Limites usados no filtro de padrões (percentil 99 dos sorteios reais): sequência até "
+            f"{padroes_reais['seq']} números, até {padroes_reais['linhas']} linha(s) e "
+            f"{padroes_reais['colunas']} coluna(s) inteiras do volante."
+        )
+
+    def filtro_gerador(game):
+        rep_count = len(set(game) & set(ultimo_resultado))
+        if not repetidas[0] <= rep_count <= repetidas[1]:
+            return False
+        if evitar_populares and alertas_padrao(game, padroes_reais, ultimo_resultado, resultados_sorteados):
+            return False
+        return True
+
     if st.button("🎯 Gerar jogos", type="primary"):
         recent_rank = frequency_table(history.tail(min(recent_window, len(history))))["Número"].tolist()
         generated_games = build_games(
@@ -727,14 +865,20 @@ with tab4:
             final0_rank=final0_rank,
             recent_rank=recent_rank,
             overdue_rank=overdue_rank,
-            seed=datetime.now().microsecond,
+            seed=None,
+            filtro=filtro_gerador,
         )
+        if len(generated_games) < qty:
+            st.warning(
+                f"Só foi possível gerar {len(generated_games)} de {qty} jogos com os filtros escolhidos. "
+                "Amplie o intervalo de repetidas ou o grupo candidato."
+            )
         st.session_state["games"] = generated_games
         st.session_state["games_strategy"] = strategy
         st.session_state["games_recent_window"] = recent_window
         st.session_state["games_candidate_size"] = candidate_size
 
-    if "games" in st.session_state:
+    if st.session_state.get("games"):
         current_games = st.session_state["games"]
         st.write(
             f"**{len(current_games)} jogos gerados · "
@@ -756,11 +900,23 @@ with tab4:
             low_count = sum(n <= 13 for n in game)
             high_count = 15 - low_count
             number_sum = sum(game)
+            repeated = len(set(game) & set(ultimo_resultado))
             st.markdown(f"**Jogo {idx:02d}**<br>{balls}", unsafe_allow_html=True)
             st.caption(
                 f"Pares: {even_count} · Ímpares: {odd_count} · "
-                f"01–13: {low_count} · 14–25: {high_count} · Soma: {number_sum}"
+                f"01–13: {low_count} · 14–25: {high_count} · Soma: {number_sum} · "
+                f"Repetidas do último concurso: {repeated}"
             )
+            alerts = alertas_padrao(game, padroes_reais, ultimo_resultado, resultados_sorteados)
+            if alerts:
+                st.caption("⚠️ Padrão popular: " + "; ".join(alerts))
+
+        if st.button(
+            "✅ Enviar estes jogos para o Conferidor",
+            on_click=enviar_para_conferidor,
+            args=(current_games,),
+        ):
+            st.success("Jogos copiados. Abra a aba ✅ Conferidor.")
 
         games_df = pd.DataFrame([
             {
@@ -799,6 +955,173 @@ with tab4:
         )
 
 
+with tab_conf:
+    st.subheader("✅ Conferidor de jogos")
+    st.caption(
+        "Cole um jogo por linha, com 15 a 20 dezenas separadas por espaço, vírgula ou ponto e vírgula. "
+        "Você também pode enviar os jogos da aba Gerador com o botão no fim da lista."
+    )
+    texto_jogos = st.text_area(
+        "Seus jogos",
+        key="conferidor_texto",
+        height=160,
+        placeholder="01 02 03 05 07 08 10 11 13 14 17 19 20 22 25",
+    )
+    jogos_usuario, erros_jogos = ler_jogos(texto_jogos or "")
+    for erro in erros_jogos:
+        st.warning(erro)
+
+    if jogos_usuario:
+        contest_min = int(history["concurso"].min())
+        contest_max = int(history["concurso"].max())
+        conf_col1, conf_col2 = st.columns(2)
+        with conf_col1:
+            concurso_alvo = st.number_input(
+                "Conferir no concurso",
+                min_value=contest_min,
+                max_value=contest_max,
+                value=contest_max,
+                step=1,
+            )
+        with conf_col2:
+            janela_conf = st.selectbox(
+                "Simular estes jogos nos últimos concursos",
+                [50, 100, 200, 500, 1000, len(history)],
+                index=1,
+                format_func=lambda v: "Todo o histórico" if v == len(history) else f"{v} concursos",
+            )
+
+        alvo = history[history["concurso"] == concurso_alvo]
+        if alvo.empty:
+            st.info(f"O concurso {concurso_alvo} não está na base.")
+        else:
+            alvo_row = alvo.iloc[0]
+            sorteadas = list(alvo_row["dezenas"])
+            st.markdown(f"**Resultado do concurso {int(concurso_alvo)}**")
+            st.markdown("".join(f'<span class="ball">{n:02d}</span>' for n in sorteadas), unsafe_allow_html=True)
+
+            linhas_conf = []
+            for idx, jogo in enumerate(jogos_usuario, start=1):
+                acertadas, contagem = conferir_jogo(jogo, sorteadas)
+                premio = valor_premios_fixos(contagem)
+                faixas = ", ".join(f"{q}× {k} pts" for k, q in sorted(contagem.items(), reverse=True) if q)
+                linhas_conf.append({
+                    "Jogo": idx,
+                    "Qtd. dezenas": len(jogo),
+                    "Acertos": len(acertadas),
+                    "Dezenas acertadas": " ".join(f"{n:02d}" for n in acertadas),
+                    "Faixas premiadas": faixas or "—",
+                    "Prêmios fixos (R$)": round(premio, 2),
+                    "Custo (R$)": round(custo_aposta(len(jogo)), 2),
+                })
+            st.dataframe(pd.DataFrame(linhas_conf), hide_index=True, width="stretch")
+            st.caption(
+                "Apostas com 16 a 20 dezenas valem como todas as combinações de 15 dentro delas; a coluna de faixas "
+                "mostra quantas dessas combinações premiaram. Prêmios de 14 e 15 acertos são por rateio e não entram na soma."
+            )
+
+        st.markdown(f"**Como estes jogos teriam se saído nos últimos {min(janela_conf, len(history))} concursos**")
+        simulacao = conferir_historico(jogos_usuario, history.tail(janela_conf))
+        st.dataframe(simulacao, hide_index=True, width="stretch")
+        gasto_total = simulacao["Gasto (R$)"].sum()
+        retorno_total = simulacao["Prêmios fixos (R$)"].sum()
+        s1, s2, s3 = st.columns(3)
+        s1.metric("Gasto total", f"R$ {gasto_total:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
+        s2.metric("Prêmios fixos", f"R$ {retorno_total:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
+        s3.metric(
+            "Retorno por real apostado",
+            f"R$ {retorno_total / gasto_total:.2f}".replace(".", ",") if gasto_total else "—",
+            help=("A média teórica de longo prazo nas faixas fixas é R$ " + f"{RETORNO_FIXO_ESPERADO / PRECO_APOSTA:.2f}".replace(".", ",") + " por real apostado."),
+        )
+        st.caption(
+            "Simulação retrospectiva com os mesmos jogos repetidos em cada concurso. "
+            "Serve para conferir histórico, não para prever resultados."
+        )
+
+with tab_fech:
+    st.subheader("🧮 Fechamentos e apostas com mais dezenas")
+    st.caption(
+        "Escolha um grupo de 16 a 19 dezenas. O app monta apostas simples de 15 dezenas dentro dele com uma garantia: "
+        "se pelo menos X das suas dezenas forem sorteadas, pelo menos uma aposta faz Y pontos. "
+        "Fechamentos não aumentam a chance por real apostado; eles organizam a cobertura e mostram o custo."
+    )
+
+    dezenas_fech = st.multiselect(
+        "Dezenas do grupo (16 a 19)",
+        options=list(range(1, 26)),
+        default=sorted(overall_rank[:18]),
+        format_func=lambda n: f"{n:02d}",
+    )
+    f_col1, f_col2 = st.columns(2)
+    with f_col1:
+        condicao = st.selectbox(
+            "Condição: se forem sorteadas pelo menos",
+            [15, 14, 13, 12, 11],
+            index=1,
+            format_func=lambda v: f"{v} das minhas dezenas",
+        )
+    with f_col2:
+        opcoes_garantia = [g for g in [15, 14, 13, 12, 11] if g <= condicao]
+        garantia = st.selectbox(
+            "Garantia: pelo menos uma aposta faz",
+            opcoes_garantia,
+            index=min(1, len(opcoes_garantia) - 1),
+            format_func=lambda v: f"{v} pontos",
+        )
+
+    n_grupo = len(dezenas_fech)
+    if not 16 <= n_grupo <= 19:
+        st.info(f"Selecionadas: {n_grupo}. Escolha entre 16 e 19 dezenas.")
+    else:
+        aposta_cheia = custo_aposta(n_grupo)
+        st.caption(
+            f"Para comparar: marcar as {n_grupo} dezenas numa única aposta custa "
+            f"R$ {aposta_cheia:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            + f" ({int(aposta_cheia / PRECO_APOSTA)} apostas simples) e cobre todas as combinações."
+        )
+        if st.button("🧮 Montar fechamento", type="primary"):
+            with st.spinner("Calculando a menor quantidade de apostas que encontrei para essa garantia..."):
+                jogos_fech, garantido = gerar_fechamento(dezenas_fech, garantia, condicao)
+            st.session_state["fechamento"] = {
+                "jogos": jogos_fech,
+                "garantido": garantido,
+                "dezenas": sorted(dezenas_fech),
+                "garantia": garantia,
+                "condicao": condicao,
+            }
+
+        fech = st.session_state.get("fechamento")
+        if fech and fech["dezenas"] == sorted(dezenas_fech):
+            jogos_fech = fech["jogos"]
+            custo_fech = len(jogos_fech) * PRECO_APOSTA
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Apostas simples", len(jogos_fech))
+            m2.metric("Custo", f"R$ {custo_fech:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
+            m3.metric("Economia vs. aposta cheia", f"{(1 - custo_fech / aposta_cheia) * 100:.1f}%".replace(".", ","))
+            if fech["garantido"]:
+                st.success(
+                    f"Garantia verificada: se {fech['condicao']} ou mais das {len(fech['dezenas'])} dezenas forem "
+                    f"sorteadas, pelo menos uma aposta faz {fech['garantia']} pontos."
+                )
+            fech_df = pd.DataFrame([
+                {"Aposta": i + 1, "Dezenas": " ".join(f"{n:02d}" for n in jogo)}
+                for i, jogo in enumerate(jogos_fech)
+            ])
+            st.dataframe(fech_df, hide_index=True, width="stretch")
+            st.download_button(
+                "⬇️ Baixar fechamento em CSV",
+                fech_df.to_csv(index=False, sep=";", encoding="utf-8-sig"),
+                "fechamento_lotofacil.csv",
+                "text/csv",
+            )
+            if st.button(
+                "✅ Enviar fechamento para o Conferidor",
+                on_click=enviar_para_conferidor,
+                args=(jogos_fech,),
+            ):
+                st.success("Apostas copiadas. Abra a aba ✅ Conferidor.")
+
+
 with tab5:
     st.subheader("🧪 Comparador de estratégias — backtest histórico")
     st.caption(
@@ -812,9 +1135,15 @@ with tab5:
 
     bt_col1, bt_col2, bt_col3 = st.columns(3)
     with bt_col1:
-        bt_window = st.selectbox("Concursos a testar", [100, 200], index=0, key="bt_window")
+        bt_window = st.selectbox(
+            "Concursos a testar",
+            [100, 200, 500, 1000],
+            index=2,
+            key="bt_window",
+            help="Janelas maiores dão resultados mais confiáveis. 1.000 concursos leva cerca de 20 a 40 segundos.",
+        )
     with bt_col2:
-        bt_bets = st.selectbox("Apostas por estratégia em cada concurso", [1, 3, 5], index=0, key="bt_bets")
+        bt_bets = st.selectbox("Apostas por estratégia em cada concurso", [1, 3, 5, 10], index=2, key="bt_bets")
     with bt_col3:
         bt_candidate_size = st.slider(
             "Grupo candidato das estratégias por ranking",
@@ -870,19 +1199,37 @@ with tab5:
             total_bets = len(results)
             first_contest = int(results["Concurso testado"].min())
             last_contest = int(results["Concurso testado"].max())
-            best_strategy = summary.iloc[0]["Estratégia"]
             top_rate = float(summary.iloc[0]["Taxa 11+ (%)"])
 
             metric1, metric2, metric3, metric4 = st.columns(4)
             metric1.metric("Concursos avaliados", f"{contest_count:,}".replace(",", "."))
             metric2.metric("Apostas simuladas", f"{total_bets:,}".replace(",", "."))
             metric3.metric("Faixa testada", f"{first_contest}–{last_contest}")
-            metric4.metric("Maior taxa 11+", f"{top_rate:.2f}%".replace(".", ","))
-
-            st.markdown(
-                f"**Melhor resultado observado nesta simulação:** {best_strategy}. "
-                "A liderança é descritiva e pode mudar com outra janela, quantidade de apostas ou nova simulação."
+            metric4.metric(
+                "Maior taxa 11+ observada",
+                f"{top_rate:.2f}%".replace(".", ","),
+                delta=f"{top_rate - PROB_11_MAIS * 100:+.2f}".replace(".", ",") + " p.p. vs. teórico",
+                delta_color="off",
             )
+
+            taxa_teorica_txt = f"{PROB_11_MAIS * 100:.2f}%".replace(".", ",")
+            significant = summary[summary["Resultado do teste"] != "Igual ao acaso"]
+            if significant.empty:
+                st.success(
+                    "**Conclusão:** nenhuma estratégia ficou diferente do acaso nesta simulação. "
+                    f"A taxa teórica de 11+ acertos de qualquer aposta é {taxa_teorica_txt}; "
+                    "as diferenças entre as estratégias cabem na variação natural."
+                )
+            else:
+                nomes = ", ".join(
+                    f"{row['Estratégia']} ({row['Resultado do teste'].lower()})"
+                    for _, row in significant.iterrows()
+                )
+                st.warning(
+                    f"**Diferença estatística detectada em:** {nomes}. Antes de confiar nisso, repita o teste "
+                    "com outra janela de concursos: um efeito real precisa se manter em períodos diferentes. "
+                    "Mesmo uma taxa um pouco maior de 11+ não torna a aposta lucrativa — veja o saldo na tabela."
+                )
 
             st.caption(
                 f"Configuração utilizada: {config.get('window', '—')} concursos · "
@@ -893,10 +1240,15 @@ with tab5:
 
             st.markdown("### Resultado por estratégia")
             st.caption(
-                "As colunas de 11, 12, 13, 14 e 15 mostram a quantidade de apostas com aquele número "
-                "exato de acertos. 'Apostas com 11+' é uma soma cumulativa."
+                "As colunas de 11 a 15 mostram quantas apostas tiveram exatamente aquele número de acertos. "
+                f"**IC 95%** é a faixa onde a taxa real da estratégia provavelmente está. "
+                f"**Resultado do teste** compara com a probabilidade teórica ({PROB_11_MAIS * 100:.2f}% de 11+) "
+                f"usando correção para 9 comparações (|z| > {Z_BONFERRONI}). "
+                f"Gasto considera R$ {PRECO_APOSTA:.2f} por aposta e prêmios fixos de 11, 12 e 13 acertos; "
+                "14 e 15 são rateio e não entram no saldo."
             )
-            st.dataframe(summary, hide_index=True, use_container_width=True)
+            summary_view = summary.drop(columns=["_ic_inf", "_ic_sup"])
+            st.dataframe(summary_view, hide_index=True, width="stretch")
 
             distribution = []
             for strategy_name in BACKTEST_STRATEGIES:
@@ -927,17 +1279,41 @@ with tab5:
                 title="Quantidade de apostas por faixa de acertos",
             )
             dist_fig.update_layout(xaxis_title="Estratégia", yaxis_title="Quantidade de apostas")
-            st.plotly_chart(dist_fig, use_container_width=True)
+            st.plotly_chart(dist_fig, width="stretch")
 
             st.markdown("### Taxa de apostas com 11 ou mais acertos")
+            rate_data = summary.sort_values("Taxa 11+ (%)", ascending=False).copy()
+            rate_data["erro_sup"] = rate_data["_ic_sup"] - rate_data["Taxa 11+ (%)"]
+            rate_data["erro_inf"] = rate_data["Taxa 11+ (%)"] - rate_data["_ic_inf"]
             rate_fig = px.bar(
-                summary.sort_values("Taxa 11+ (%)", ascending=False),
+                rate_data,
                 x="Estratégia",
                 y="Taxa 11+ (%)",
-                hover_data=["Apostas", "Apostas com 11+", "Média de acertos", "Máximo de acertos"],
-                title="Comparação da taxa observada de 11+ acertos",
+                error_y="erro_sup",
+                error_y_minus="erro_inf",
+                color="Resultado do teste",
+                color_discrete_map={
+                    "Igual ao acaso": "#8A8A8A",
+                    "Acima do acaso": "#16A36A",
+                    "Abaixo do acaso": "#E09B35",
+                },
+                hover_data=["Apostas", "Apostas com 11+", "IC 95% (%)", "Média de acertos"],
+                title="Taxa observada de 11+ acertos, com intervalo de 95%",
             )
-            st.plotly_chart(rate_fig, use_container_width=True)
+            rate_fig.add_hline(
+                y=PROB_11_MAIS * 100,
+                line_dash="dash",
+                line_color="#E05252",
+                annotation_text=f"Teórico: {PROB_11_MAIS * 100:.2f}%".replace(".", ","),
+                annotation_position="top left",
+            )
+            rate_fig.update_layout(legend_title="Teste estatístico")
+            st.plotly_chart(rate_fig, width="stretch")
+            st.caption(
+                "Barras cujo intervalo cruza a linha vermelha não se distinguem do acaso. "
+                f"Média teórica de acertos por aposta: {MEDIA_TEORICA:.0f}. "
+                f"Taxa teórica de 12+: {PROB_12_MAIS * 100:.2f}%."
+            )
 
             st.markdown("### Detalhamento das apostas simuladas")
             filter_strategy = st.selectbox(
@@ -949,7 +1325,7 @@ with tab5:
             st.dataframe(
                 filtered.sort_values(["Concurso testado", "Estratégia", "Aposta"]),
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
 
             csv_bt = results.to_csv(index=False, sep=";", encoding="utf-8-sig")
@@ -961,7 +1337,7 @@ with tab5:
             )
             excel_bt = io.BytesIO()
             with pd.ExcelWriter(excel_bt, engine="openpyxl") as writer:
-                summary.to_excel(writer, sheet_name="Resumo", index=False)
+                summary_view.to_excel(writer, sheet_name="Resumo", index=False)
                 results.to_excel(writer, sheet_name="Apostas simuladas", index=False)
             st.download_button(
                 "📊 Baixar relatório do backtest (Excel)",
@@ -980,7 +1356,7 @@ with tab6:
     view = history[(history["concurso"] >= selected[0]) & (history["concurso"] <= selected[1])].copy()
     view["Data"] = view["data"].dt.strftime("%d/%m/%Y")
     view = view.rename(columns={"concurso":"Concurso", "dezenas_txt":"Dezenas"})
-    st.dataframe(view[["Concurso","Data","Dezenas"]], hide_index=True, use_container_width=True)
+    st.dataframe(view[["Concurso","Data","Dezenas"]], hide_index=True, width="stretch")
     st.download_button("⬇️ Exportar histórico filtrado CSV",
                        view[["Concurso","Data","Dezenas"]].to_csv(index=False, sep=";", encoding="utf-8-sig"),
                        "historico_lotofacil.csv", "text/csv")
